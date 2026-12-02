@@ -1,0 +1,26 @@
+From: Michał Szczepaniak <m.szczepaniak.000@gmail.com>
+Subject: [PATCH] power: supply: qcom_pm8150b: report a float APSD result as SDP
+
+On the Xiaomi Pad 6 (pipa) APSD returns FLOAT_CHARGER when the tablet is
+plugged into a PC, even though the USB gadget enumerates. Reporting that as
+DCP raised the current limit to 3.3 A and made userspace treat the host as a
+wall charger. Report it as SDP (500 mA) instead.
+
+---
+--- a/drivers/power/supply/qcom_pm8150b_charger.c
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -381,7 +381,13 @@
+ 	} else if (stat & OCP_CHARGER_BIT){
+ 		*val = POWER_SUPPLY_USB_TYPE_DCP;
+ 	} else if (stat & FLOAT_CHARGER_BIT){
+-		*val = POWER_SUPPLY_USB_TYPE_DCP;
++		/*
++		 * APSD reports "float" (D+/D- not detected) on pipa even when
++		 * a PC is connected and the gadget enumerates. Treat it like an
++		 * SDP: limit the current to 500 mA and let userspace (e.g.
++		 * usb-moded) see a data-capable port rather than a wall charger.
++		 */
++		*val = POWER_SUPPLY_USB_TYPE_SDP;
+ 	} else if (stat & QC_2P0_BIT){
+ 		*val = POWER_SUPPLY_USB_TYPE_DCP;
+ 	} else if (stat & QC_3P0_BIT){
