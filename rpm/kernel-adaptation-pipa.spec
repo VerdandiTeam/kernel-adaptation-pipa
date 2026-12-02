@@ -33,4 +33,6 @@ Release:        1
 Provides:       droid-hal-pipa-kernel
 Provides:       droid-hal-pipa-kernel-modules
 
+BuildRequires:  git
+
 %include kernel-adaptation-simplified/kernel-adaptation-simplified.inc
