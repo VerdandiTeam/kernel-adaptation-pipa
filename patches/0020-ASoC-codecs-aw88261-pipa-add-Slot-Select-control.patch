@@ -1,0 +1,124 @@
+From: Michał Szczepaniak <m.szczepaniak.000@gmail.com>
+Subject: [PATCH] ASoC: codecs: aw88261: pipa: add a Slot Select control
+
+Each pipa amplifier plays a fixed TDM slot (PR/SL right, PL/SR left).
+Add a per-amp "Slot Select" control (0 = left, 1 = right) so userspace
+(pipa-audio-rotation) can swap channels when the screen rotates. It
+defaults to the previous fixed mapping and applies immediately.
+
+---
+--- a/sound/soc/codecs/aw88261.h	2026-12-03 00:22:54.148730509 +0000
++++ b/sound/soc/codecs/aw88261.h	2026-12-03 00:23:22.727385991 +0000
+@@ -611,6 +611,9 @@
+ 	unsigned int rxr_slotvld_mask;
+ 
+ 	bool phase_sync;
++
++	/* pipa: TDM slot this amp plays (0 = left, 1 = right), -1 = default */
++	int pipa_slot;
+ };
+ 
+ #endif
+--- a/sound/soc/codecs/aw88261.c	2026-12-03 00:22:54.148730509 +0000
++++ b/sound/soc/codecs/aw88261.c	2026-12-03 00:23:22.726385968 +0000
+@@ -124,6 +124,21 @@
+ 	return -EPERM;
+ }
+ 
++/*
++ * pipa: the TDM slot (0 = left, 1 = right) an amplifier plays. By default
++ * channels 0/1 (PR/SL) take the right slot and 2/3 (PL/SR) the left one;
++ * the "Slot Select" control overrides it, e.g. to follow screen rotation.
++ */
++static unsigned int aw88261_pipa_slot(struct aw88261 *aw88261)
++{
++	unsigned int ch = aw88261->aw_pa->channel;
++
++	if (aw88261->pipa_slot >= 0)
++		return aw88261->pipa_slot;
++
++	return ch == 0 || ch == 1;
++}
++
+ static int aw88261_dev_configure_syspll(struct aw88261 *aw88261)
+ {
+ 	struct aw_device *aw_dev = aw88261->aw_pa;
+@@ -141,7 +156,7 @@
+ 	 * the right path on SL/SR, which stays silent with this TDM setup.
+ 	 */
+ 	if (of_machine_is_compatible("xiaomi,pipa")) {
+-		unsigned int slot = (aw_dev->channel == 0 || aw_dev->channel == 1);
++		unsigned int slot = aw88261_pipa_slot(aw88261);
+ 
+ 		ret = regmap_write(aw_dev->regmap, AW88261_I2SCTRL2_REG,
+ 				  AW88261_SLOT_NUM_TDM8S_VALUE |
+@@ -1053,6 +1068,49 @@
+  */
+ static const DECLARE_TLV_DB_SCALE(volume_tlv, -9000, 25, 0);
+ 
++static int aw88261_slot_get(struct snd_kcontrol *kcontrol,
++			    struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *codec = snd_kcontrol_chip(kcontrol);
++	struct aw88261 *aw88261 = snd_soc_component_get_drvdata(codec);
++
++	ucontrol->value.integer.value[0] = aw88261_pipa_slot(aw88261);
++
++	return 0;
++}
++
++static int aw88261_slot_set(struct snd_kcontrol *kcontrol,
++			    struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *codec = snd_kcontrol_chip(kcontrol);
++	struct aw88261 *aw88261 = snd_soc_component_get_drvdata(codec);
++	int value = ucontrol->value.integer.value[0];
++	int ret;
++
++	if (value < 0 || value > 1)
++		return -EINVAL;
++
++	if (aw88261_pipa_slot(aw88261) == value)
++		return 0;
++
++	mutex_lock(&aw88261->lock);
++	aw88261->pipa_slot = value;
++	/* Takes effect right away; the next stream start uses it as well. */
++	ret = regmap_update_bits(aw88261->regmap, AW88261_I2SCTRL2_REG,
++				 ~AW88261_I2S_RXL_SLOTVLD_MASK &
++				 ~AW88261_I2S_RXR_SLOTVLD_MASK,
++				 (value << AW88261_I2S_RXL_SLOTVLD_START_BIT) |
++				 (value << AW88261_I2S_RXR_SLOTVLD_START_BIT));
++	mutex_unlock(&aw88261->lock);
++
++	return ret ? ret : 1;
++}
++
++static const struct snd_kcontrol_new aw88261_pipa_controls[] = {
++	SOC_SINGLE_EXT("Slot Select", SND_SOC_NOPM, 0, 1, 0,
++		aw88261_slot_get, aw88261_slot_set),
++};
++
+ static const struct snd_kcontrol_new aw88261_controls[] = {
+ 	SOC_SINGLE_EXT_TLV("PCM Playback Volume", AW88261_SYSCTRL2_REG,
+ 		6, AW88261_CTL_MAX_VOL, 1,
+@@ -1252,6 +1310,10 @@
+ 
+ 	ret = snd_soc_add_component_controls(component, aw88261_controls,
+ 							ARRAY_SIZE(aw88261_controls));
++	if (!ret && of_machine_is_compatible("xiaomi,pipa"))
++		ret = snd_soc_add_component_controls(component,
++				aw88261_pipa_controls,
++				ARRAY_SIZE(aw88261_pipa_controls));
+ 
+ 	return ret;
+ }
+@@ -1337,6 +1399,8 @@
+ 	if (!aw88261)
+ 		return -ENOMEM;
+ 
++	aw88261->pipa_slot = -1;
++
+ 	/* set defaults */
+ 	aw88261->slot_num_value = AW88261_SLOT_NUM_I2S_MODE_VALUE;
+ 	aw88261->sr_value = AW88261_I2SSR_48KHZ_VALUE;
