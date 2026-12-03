@@ -1,0 +1,165 @@
+From: Michał Szczepaniak <m.szczepaniak.000@gmail.com>
+Subject: [PATCH] Input: nt36523: tell the touch IC when external power is connected
+
+Touch stops working while pipa is charging: charger noise swamps the
+panel unless the firmware is switched to its charger profile. Xiaomi's
+pipa driver (MiCode pipa-t-oss, drivers/input/touchscreen/nt36532)
+does this with a power supply notifier that sends host command 0x53
+(plugged) or 0x51 (unplugged). Do the same, and resend the state after
+every firmware load (boot update, resume, ESD recovery), since the IC
+forgets it on reload.
+
+---
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.h
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.h
+@@ -24,6 +24,7 @@
+ #include <linux/input.h>
+ #include <linux/notifier.h>
+ #include <linux/of.h>
++#include <linux/power_supply.h>
+ #include <linux/spi/spi.h>
+ #include <linux/uaccess.h>
+ 
+@@ -133,6 +134,9 @@
+ 	struct work_struct pen_charge_state_change_work;
+ 	bool pen_is_charge;
+ 	struct notifier_block pen_charge_state_notifier;
++	struct work_struct usb_plug_work;
++	struct notifier_block usb_plug_notifier;
++	int usb_plugged;
+ 	uint16_t addr;
+ 	int8_t phys[32];
+ #if defined(CONFIG_FB)
+@@ -260,6 +264,7 @@
+ void Boot_Update_Firmware(struct work_struct *work);
+ int32_t nvt_wait_auto_copy(void);
+ int32_t disable_pen_input_device(bool disable);
++void nvt_update_usb_plug(bool force);
+ #if NVT_TOUCH_ESD_PROTECT
+ extern void nvt_esd_check_enable(uint8_t enable);
+ #endif /* #if NVT_TOUCH_ESD_PROTECT */
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -836,6 +836,7 @@
+ 		NVT_ERR("do ESD recovery, timer = %d, retry = %d\n", timer, esd_retry);
+ 		/* do esd recovery, reload fw */
+ 		nvt_update_firmware(ts->fw_name);
++		nvt_update_usb_plug(true);
+ 		mutex_unlock(&ts->lock);
+ 		/* update interrupt timer */
+ 		irq_timer = jiffies;
+@@ -1203,6 +1204,65 @@
+ 	return ret;
+ }
+ 
++/*
++ * Tell the touch IC whether external power is connected (host command
++ * 0x53 plugged, 0x51 unplugged), as Xiaomi's pipa driver does. The
++ * firmware then uses its charger noise profile; without it touch stops
++ * working while charging. The IC forgets the state on every firmware
++ * load, so callers that reload it pass force. Caller holds ts->lock.
++ */
++void nvt_update_usb_plug(bool force)
++{
++	uint8_t buf[3] = {0};
++	int32_t ret;
++	int plugged;
++
++	if (!bTouchIsAwake || !ts)
++		return;
++
++	plugged = power_supply_is_system_supplied() > 0;
++	if (!force && plugged == ts->usb_plugged)
++		return;
++
++	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
++	if (ret < 0) {
++		NVT_ERR("Set event buffer index fail!\n");
++		return;
++	}
++
++	buf[0] = EVENT_MAP_HOST_CMD;
++	buf[1] = plugged ? 0x53 : 0x51;
++	buf[2] = 0x00;
++	ret = CTP_SPI_WRITE(ts->client, buf, 3);
++	if (ret < 0) {
++		NVT_ERR("set charger state failed, ret=%d\n", ret);
++		return;
++	}
++
++	ts->usb_plugged = plugged;
++	NVT_LOG("external power %s\n", plugged ? "connected" : "disconnected");
++}
++
++static void nvt_usb_plug_work(struct work_struct *work)
++{
++	mutex_lock(&ts->lock);
++	nvt_update_usb_plug(false);
++	mutex_unlock(&ts->lock);
++}
++
++/* Atomic notifier: called for every power supply change, must not sleep. */
++static int nvt_usb_plug_notifier_call(struct notifier_block *nb,
++				      unsigned long event, void *data)
++{
++	struct nvt_ts_data *ts = container_of(nb, struct nvt_ts_data,
++					     usb_plug_notifier);
++
++	if (event == PSY_EVENT_PROP_CHANGED && ts->event_wq)
++		queue_work(ts->event_wq, &ts->usb_plug_work);
++
++	return NOTIFY_OK;
++}
++
+ static void nvt_suspend_work(struct work_struct *work)
+ {
+ 	struct nvt_ts_data *ts_core = container_of(work, struct nvt_ts_data, suspend_work);
+@@ -1536,6 +1596,18 @@
+ 	}
+ 
+ 	bTouchIsAwake = 1;
++
++	ts->usb_plugged = -1;
++	INIT_WORK(&ts->usb_plug_work, nvt_usb_plug_work);
++	ts->usb_plug_notifier.notifier_call = nvt_usb_plug_notifier_call;
++	ret = power_supply_reg_notifier(&ts->usb_plug_notifier);
++	if (ret) {
++		NVT_ERR("register power supply notifier failed. ret=%d\n", ret);
++		ts->usb_plug_notifier.notifier_call = NULL;
++		ret = 0;
++	}
++	queue_work(ts->event_wq, &ts->usb_plug_work);
++
+ 	NVT_LOG("end\n");
+ 
+ 	nvt_irq_enable(true);
+@@ -1627,6 +1699,11 @@
+ 
+ 	pen_charge_state_notifier_unregister_client(&ts->pen_charge_state_notifier);
+ 	cancel_work_sync(&ts->pen_charge_state_change_work);
++	if (ts->usb_plug_notifier.notifier_call) {
++		power_supply_unreg_notifier(&ts->usb_plug_notifier);
++		ts->usb_plug_notifier.notifier_call = NULL;
++	}
++	cancel_work_sync(&ts->usb_plug_work);
+ 
+ #if NVT_TOUCH_ESD_PROTECT
+ 	if (nvt_esd_check_wq) {
+@@ -1843,6 +1920,7 @@
+ #endif /* #if NVT_TOUCH_ESD_PROTECT */
+ 
+ 	bTouchIsAwake = 1;
++	nvt_update_usb_plug(true);
+ 
+ 	mutex_unlock(&ts->lock);
+ 
+--- a/drivers/input/touchscreen/nt36523/nt36xxx_fw_update.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx_fw_update.c
+@@ -896,6 +896,7 @@
+ 		nvt_update_firmware(ts->fw_name);
+ 	}
+ 	disable_pen_input_device(false);
++	nvt_update_usb_plug(true);
+ 	nvt_get_fw_info();
+ 	mutex_unlock(&ts->lock);
+ }
