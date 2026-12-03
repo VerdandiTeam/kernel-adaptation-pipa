@@ -12,9 +12,10 @@ Select the left receive path on all four amplifiers: the firmware selects
 the right path on SL/SR, leaving those two speakers silent with this TDM
 setup. The selected TDM slot determines which stereo channel is played.
 
-With the keyboard connector below the screen, PL is lower left, PR is
-upper right, SL is lower right, and SR is upper left. Route channels 2/3
-(PL/SR) to the left stereo slot and channels 0/1 (PR/SL) to the right.
+Speaker positions (measured, tablet held in portrait): PL upper left,
+SR upper right, SL lower left, PR lower right. Route channels 2/3 (PL/SR,
+the upper pair) to the left stereo slot and channels 0/1 (PR/SL, the lower
+pair) to the right, which gives stereo in one of the landscape orientations.
 
 Linux 7.2 provides the format and hardware-parameter callbacks upstream.
 ---
@@ -35,9 +36,9 @@ index dbdf51188cf5..421406a52dd6 100644
 +	 * its eight-slot TDM bus. The machine driver only configures slots on
 +	 * the CPU DAI, so the cached codec settings still describe I2S.
 +	 * Preserve that setup, selecting the matching stereo slot for each
-+	 * amplifier. In landscape with the keyboard
-+	 * connector below the screen, channels 0/1 (PR/SL) are on the right
-+	 * and channels 2/3 (PL/SR) are on the left.
++	 * amplifier. Held in portrait, PL is upper left, SR upper right,
++	 * SL lower left and PR lower right: channels 2/3 (PL/SR) are the upper
++	 * pair (left slot), channels 0/1 (PR/SL) the lower pair (right slot).
 +	 * Use the left receive path on every amplifier; the firmware selects
 +	 * the right path on SL/SR, which stays silent with this TDM setup.
 +	 */
